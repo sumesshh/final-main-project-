@@ -58,11 +58,11 @@ Run the provided start script or use uvicorn directly:
 run.bat
 
 # Manual
-uvicorn backend.main:app --host 127.0.0.1 --port 8000
+uvicorn backend.main:app --host 127.0.0.1 --port 8001
 ```
 
 ### 3. View
-Open your browser to `http://localhost:8000`.
+Open your browser to `http://localhost:8001`.
 
 ## Project Structure
 

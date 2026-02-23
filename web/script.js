@@ -675,106 +675,176 @@ function findAllBoundaryLoops(geometry) {
  * Then run Laplacian smoothing on the newly added vertices so
  * normals and curvature blend into the surrounding surface seamlessly.
  */
-function fillAllBlackHolesOnGeometry(geometry, smoothIterations = 6) {
+function fillAllBlackHolesOnGeometry(geometry, smoothIterations = 48) {
     const loops = findAllBoundaryLoops(geometry);
     if (loops.length === 0) return 0;
 
+    // Catastrophic Attribute Sync: Ensure shader stability by removing potentially 
+    // mismatched GLTF attributes (UVs, Colors, Tangents) before geometric surgery.
+    const preservedAttributes = ['position'];
+    Object.keys(geometry.attributes).forEach(name => {
+        if (!preservedAttributes.includes(name)) geometry.deleteAttribute(name);
+    });
+
     const posAttr = geometry.attributes.position;
-    const positions = Array.from(posAttr.array);
-    const newIdx = Array.from(geometry.index.array);
-    const newVertStart = positions.length / 3; // index of first patch vertex
-    const patchVerts = []; // indices of all centroid vertices we add
+    const initialPos = Array.from(posAttr.array);
+    const initialIndex = Array.from(geometry.index.array);
+    const initialVertCount = initialPos.length / 3;
+
+    // Build adjacency for boundary relaxation
+    const boundaryAdj = new Map();
+    for (const loop of loops) {
+        for (let i = 0; i < loop.length; i++) {
+            const v = loop[i];
+            const prev = loop[(i - 1 + loop.length) % loop.length];
+            const next = loop[(i + 1) % loop.length];
+            boundaryAdj.set(v, [prev, next]);
+        }
+    }
+
+    // 1. Boundary Relaxation (Geometric Engineering: eliminate jagged edges)
+    const relaxedPos = [...initialPos];
+    for (let iter = 0; iter < 4; iter++) {
+        const tempPos = [...relaxedPos];
+        boundaryAdj.forEach((neighbors, vi) => {
+            const [n1, n2] = neighbors;
+            for (let axis = 0; axis < 3; axis++) {
+                const avg = (relaxedPos[n1 * 3 + axis] + relaxedPos[n2 * 3 + axis]) * 0.5;
+                tempPos[vi * 3 + axis] = relaxedPos[vi * 3 + axis] * 0.4 + avg * 0.6;
+            }
+        });
+        for (let i = 0; i < relaxedPos.length; i++) relaxedPos[i] = tempPos[i];
+    }
+
+    const finalPositions = [...relaxedPos];
+    const finalIndex = [...initialIndex];
 
     let filled = 0;
+
     for (const loop of loops) {
         if (loop.length < 3) continue;
 
-        // Compute loop centroid lifted slightly outward (along average normal).
+        // Calculate Loop Statistics
         let cx = 0, cy = 0, cz = 0;
-        for (const vi of loop) {
-            cx += posAttr.getX(vi);
-            cy += posAttr.getY(vi);
-            cz += posAttr.getZ(vi);
-        }
-        const inv = 1 / loop.length;
-        cx *= inv; cy *= inv; cz *= inv;
-
-        // Estimate outward normal of hole plane via Newell's method.
         let nx = 0, ny = 0, nz = 0;
+        let avgEdgeLen = 0;
+
         for (let i = 0; i < loop.length; i++) {
-            const ai = loop[i], bi = loop[(i + 1) % loop.length];
-            const ax = posAttr.getX(ai), ay = posAttr.getY(ai), az = posAttr.getZ(ai);
-            const bx = posAttr.getX(bi), by = posAttr.getY(bi), bz = posAttr.getZ(bi);
+            const vi = loop[i];
+            const bi = loop[(i + 1) % loop.length];
+            const ax = relaxedPos[vi * 3], ay = relaxedPos[vi * 3 + 1], az = relaxedPos[vi * 3 + 2];
+            const bx = relaxedPos[bi * 3], by = relaxedPos[bi * 3 + 1], bz = relaxedPos[bi * 3 + 2];
+
+            cx += ax; cy += ay; cz += az;
             nx += (ay - by) * (az + bz);
             ny += (az - bz) * (ax + bx);
             nz += (ax - bx) * (ay + by);
+            avgEdgeLen += Math.sqrt((ax - bx) ** 2 + (ay - by) ** 2 + (az - bz) ** 2);
         }
+        const invL = 1 / loop.length;
+        cx *= invL; cy *= invL; cz *= invL;
+        avgEdgeLen *= invL;
+
         const nlen = Math.sqrt(nx * nx + ny * ny + nz * nz) || 1;
         nx /= nlen; ny /= nlen; nz /= nlen;
 
-        // Add centroid, very slightly pulled inward (avoid z-fighting).
-        const LIFT = 0.0;
-        const cIdx = positions.length / 3;
-        positions.push(cx + nx * LIFT, cy + ny * LIFT, cz + nz * LIFT);
-        patchVerts.push(cIdx);
+        // 2. Curvature Inflation (Engineering: avoid flat caps)
+        // Calculate hole "radius" estimate
+        let maxDist = 0;
+        for (const vi of loop) {
+            const dx = relaxedPos[vi * 3] - cx, dy = relaxedPos[vi * 3 + 1] - cy, dz = relaxedPos[vi * 3 + 2] - cz;
+            maxDist = Math.max(maxDist, Math.sqrt(dx * dx + dy * dy + dz * dz));
+        }
+        // Offset center along normal proportional to hole size (dome effect)
+        const LIFT = maxDist * 0.15;
+        cx += nx * LIFT; cy += ny * LIFT; cz += nz * LIFT;
 
-        // Fan triangles - winding is chosen to match outward normal direction.
+        // 3. Dynamic Subdivision (Engineering: density for smoothness)
+        const numRings = maxDist > avgEdgeLen * 6 ? 3 : (maxDist > avgEdgeLen * 3 ? 2 : 1);
+        const centerIdx = finalPositions.length / 3;
+        finalPositions.push(cx, cy, cz);
+
+        let prevRing = loop;
+        for (let r = 1; r <= numRings; r++) {
+            const t = r / (numRings + 1);
+            if (r < numRings + 1) {
+                const currentRingStart = finalPositions.length / 3;
+                const currentRing = [];
+                for (let i = 0; i < loop.length; i++) {
+                    const vi = loop[i];
+                    const px = relaxedPos[vi * 3] * (1 - t) + cx * t;
+                    const py = relaxedPos[vi * 3 + 1] * (1 - t) + cy * t;
+                    const pz = relaxedPos[vi * 3 + 2] * (1 - t) + cz * t;
+                    currentRing.push(currentRingStart + i);
+                    finalPositions.push(px, py, pz);
+                }
+
+                // Triangulate bridge between prevRing and currentRing
+                for (let i = 0; i < loop.length; i++) {
+                    const a = prevRing[i], b = prevRing[(i + 1) % loop.length];
+                    const c = currentRing[i], d = currentRing[(i + 1) % loop.length];
+                    finalIndex.push(a, b, c);
+                    finalIndex.push(b, d, c);
+                }
+                prevRing = currentRing;
+            }
+        }
+        // Final fan to center from the last ring
         for (let i = 0; i < loop.length; i++) {
-            const a = loop[i];
-            const b = loop[(i + 1) % loop.length];
-            newIdx.push(a, b, cIdx);
+            finalIndex.push(prevRing[i], prevRing[(i + 1) % loop.length], centerIdx);
         }
         filled++;
     }
 
     if (filled === 0) return 0;
 
-    // Write updated buffers before smoothing.
-    geometry.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
-    geometry.setIndex(newIdx);
+    geometry.setAttribute('position', new THREE.Float32BufferAttribute(finalPositions, 3));
+    geometry.setIndex(finalIndex);
     geometry.computeVertexNormals();
 
-    // ── Laplacian smoothing pass: blend the centroid vertices toward their ring.
-    //    We also smooth the 1-ring neighbours of each centroid to remove seams.
+    // 4. Robust Differential Smoothing
     if (smoothIterations > 0) {
-        const totalVerts = positions.length / 3;
-        // Build full adjacency for all vertices.
-        const adjAll = Array.from({ length: totalVerts }, () => new Set());
-        const idxArr = geometry.index.array;
-        for (let i = 0; i < idxArr.length; i += 3) {
-            const [a, b, c] = [idxArr[i], idxArr[i + 1], idxArr[i + 2]];
-            adjAll[a].add(b); adjAll[a].add(c);
-            adjAll[b].add(a); adjAll[b].add(c);
-            adjAll[c].add(a); adjAll[c].add(b);
+        const totalVerts = finalPositions.length / 3;
+        const adj = Array.from({ length: totalVerts }, () => new Set());
+        const idx = geometry.index.array;
+        for (let i = 0; i < idx.length; i += 3) {
+            const a = idx[i], b = idx[i + 1], c = idx[i + 2];
+            adj[a].add(b); adj[a].add(c);
+            adj[b].add(a); adj[b].add(c);
+            adj[c].add(a); adj[c].add(b);
         }
 
-        // Collect vertices to smooth: centroid + 1-ring boundary vertices.
-        const smoothSet = new Set(patchVerts);
-        for (const ci of patchVerts) {
-            for (const n of adjAll[ci]) smoothSet.add(n);
+        const smoothSet = new Set();
+        // Include new vertices and 2-rings of original vertices near the boundary
+        for (let i = initialVertCount; i < totalVerts; i++) {
+            smoothSet.add(i);
+            for (const n of adj[i]) {
+                smoothSet.add(n);
+                for (const nn of adj[n]) smoothSet.add(nn);
+            }
         }
 
-        const pos = Array.from(geometry.attributes.position.array);
+        const currentBuff = Array.from(geometry.attributes.position.array);
         for (let iter = 0; iter < smoothIterations; iter++) {
-            const next = pos.slice();
+            const nextBuff = [...currentBuff];
             for (const vi of smoothSet) {
-                const ns = Array.from(adjAll[vi]);
-                if (ns.length === 0) continue;
+                const ns = Array.from(adj[vi]);
+                if (ns.length < 2) continue;
                 let ax = 0, ay = 0, az = 0;
                 for (const ni of ns) {
-                    ax += pos[ni * 3];
-                    ay += pos[ni * 3 + 1];
-                    az += pos[ni * 3 + 2];
+                    ax += currentBuff[ni * 3];
+                    ay += currentBuff[ni * 3 + 1];
+                    az += currentBuff[ni * 3 + 2];
                 }
-                const w = 1 / ns.length;
-                // Weighted blend: 0.5 Laplacian step → gentle pull.
-                next[vi * 3] = pos[vi * 3] + 0.5 * (ax * w - pos[vi * 3]);
-                next[vi * 3 + 1] = pos[vi * 3 + 1] + 0.5 * (ay * w - pos[vi * 3 + 1]);
-                next[vi * 3 + 2] = pos[vi * 3 + 2] + 0.5 * (az * w - pos[vi * 3 + 2]);
+                const weight = 0.5;
+                const invN = 1 / ns.length;
+                nextBuff[vi * 3] = currentBuff[vi * 3] * (1 - weight) + (ax * invN) * weight;
+                nextBuff[vi * 3 + 1] = currentBuff[vi * 3 + 1] * (1 - weight) + (ay * invN) * weight;
+                nextBuff[vi * 3 + 2] = currentBuff[vi * 3 + 2] * (1 - weight) + (az * invN) * weight;
             }
-            for (let i = 0; i < pos.length; i++) pos[i] = next[i];
+            for (let i = 0; i < currentBuff.length; i++) currentBuff[i] = nextBuff[i];
         }
-        geometry.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
+        geometry.setAttribute('position', new THREE.Float32BufferAttribute(currentBuff, 3));
         geometry.computeVertexNormals();
     }
 
@@ -783,22 +853,17 @@ function fillAllBlackHolesOnGeometry(geometry, smoothIterations = 6) {
     return filled;
 }
 
-/**
- * Apply the full hole-fill post-process to every mesh in `model`.
- * Also ensures the material is a bunny-white DoubleSide standard material
- * so no dark interior faces can show through any gap.
- */
 function fillAllBlackHoles(model) {
     let total = 0;
     model.traverse((child) => {
         if (!child.isMesh || !child.geometry) return;
-        total += fillAllBlackHolesOnGeometry(child.geometry, 8);
+        total += fillAllBlackHolesOnGeometry(child.geometry, 32);
     });
     return total;
 }
 
 /**
- * Re-apply the exact same material used for input datasets (0x9fc4ff blue-tinted white)
+ * Re-apply the exact same material used for input datasets (pure bunny white)
  * to every mesh in `model`, with DoubleSide + emissive self-illumination.
  * The emissive component ensures interior back-faces visible through holes
  * glow in the same hue as the surface, so no darkness can show through.
@@ -808,16 +873,16 @@ function applyMatchingInputMaterial(model) {
         if (!child.isMesh) return;
         const applyMat = (mat) => {
             if (!mat) return;
-            mat.color.setHex(0x9fc4ff);
+            mat.color.setHex(0xffffff);
             mat.roughness = 0.38;
             mat.metalness = 0.05;
             mat.side = THREE.DoubleSide;
             // Emissive self-illumination: interior faces visible through holes
             // will appear in the same blue-tinted hue instead of dark/black.
             if (mat.emissive && typeof mat.emissive.setHex === 'function') {
-                mat.emissive.setHex(0x4a6baa);
+                mat.emissive.setHex(0x222222);
             }
-            mat.emissiveIntensity = 0.06;  // subtle lift only – preserves all 3D shading
+            mat.emissiveIntensity = 0.08;  // increased lift to match pure white aesthetic and fill voids
             mat.wireframe = false;
             mat.needsUpdate = true;
         };
@@ -835,8 +900,8 @@ function applyMatchingInputMaterial(model) {
  * 2. Small-gap pass for any residual tiny holes.
  * 3. Inner shell occluder coloured 0x9fc4ff so any opening that slips through
  *    shows the same surface colour instead of the dark scene background.
- * 4. Resets material to exactly match the input dataset colour (0x9fc4ff),
- *    with zero emissive so the shading looks identical to the input view.
+ * 4. Resets material to exactly match the input dataset colour (bunny white),
+ *    with subtle emissive so the shading looks seamless.
  */
 function applyFullHoleFill(model) {
     // 1. Geometric hole fill – close all boundary loops.
@@ -988,47 +1053,44 @@ function addInnerShellOccluder(model) {
     // Remove any previous occluder.
     if (model.userData.innerShellGroup) {
         model.remove(model.userData.innerShellGroup);
-        model.userData.innerShellGroup.traverse((node) => {
-            if (node.isMesh) {
-                if (node.geometry) node.geometry.dispose();
-                if (node.material) node.material.dispose();
-            }
-        });
         model.userData.innerShellGroup = null;
     }
 
-    // Compute the world-space bounding box of the whole model.
-    const wBox = new THREE.Box3().setFromObject(model);
-    if (wBox.isEmpty()) return;
+    // Engineering Fix: Calculate the local-space bounding box accurately.
+    // Instead of world Box3, we compute the union of local geometries.
+    const localBox = new THREE.Box3();
+    let hasGeom = false;
+    model.traverse((child) => {
+        if (child.isMesh && child.geometry) {
+            if (!child.geometry.boundingBox) child.geometry.computeBoundingBox();
+            localBox.union(child.geometry.boundingBox);
+            hasGeom = true;
+        }
+    });
 
-    const wCenter = wBox.getCenter(new THREE.Vector3());
-    const wSize = wBox.getSize(new THREE.Vector3());
+    if (!hasGeom) return;
 
-    // Use FULL bounding-box dimensions (fill = 1.0) so the box reaches every extremity
-    // including ear tips, arm tips, etc.  Because the box colour EXACTLY matches the
-    // mesh surface colour (0x9fc4ff), any z-fighting on intact surfaces is invisible
-    // (both the mesh face and the box face show the same colour).
-    // polygonOffset pushes the box depth slightly away from the camera so the outer
-    // mesh wins the depth-test on solid surfaces and the box shows only through holes.
-    const occGeo = new THREE.BoxGeometry(wSize.x, wSize.y, wSize.z);
+    const size = localBox.getSize(new THREE.Vector3());
+    const center = localBox.getCenter(new THREE.Vector3());
+
+    // Create a local-scaled white occluder.
+    const occGeo = new THREE.BoxGeometry(size.x * 0.99, size.y * 0.99, size.z * 0.99);
     const occMat = new THREE.MeshBasicMaterial({
-        color: 0x9fc4ff,   // matches input dataset colour exactly
+        color: 0xffffff,
         side: THREE.DoubleSide,
         depthTest: true,
         depthWrite: true,
         polygonOffset: true,
-        polygonOffsetFactor: 4,          // push away from camera → outer mesh wins
+        polygonOffsetFactor: 4,
         polygonOffsetUnits: 4,
     });
-    const occMesh = new THREE.Mesh(occGeo, occMat);
 
-    // Position in model-local space (worldToLocal handles any model transform).
-    const localCenter = model.worldToLocal(wCenter.clone());
-    occMesh.position.copy(localCenter);
+    const occMesh = new THREE.Mesh(occGeo, occMat);
+    occMesh.position.copy(center);
+    occMesh.renderOrder = -1; // ensure it is drawn as a background fill
 
     const shellGroup = new THREE.Group();
     shellGroup.add(occMesh);
-    shellGroup.userData.syntheticOccluder = true;
     model.add(shellGroup);
     model.userData.innerShellGroup = shellGroup;
 }
@@ -1414,7 +1476,7 @@ try {
                 (gltf) => {
                     currentModel = gltf.scene;
                     const material = new THREE.MeshStandardMaterial({
-                        color: 0x9fc4ff,
+                        color: 0xffffff,
                         vertexColors: false,
                         roughness: 0.38,
                         metalness: 0.05,
@@ -1672,7 +1734,7 @@ try {
             setReconstructionState(
                 'error',
                 'Initialization Failed',
-                'Could not load dataset list from API. Ensure backend is running on port 8000.'
+                'Could not load dataset list from API. Ensure backend is running on port 8001.'
             );
             error(`API Error: ${err.message}`);
             hideSplash();
