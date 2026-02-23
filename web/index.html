@@ -1,0 +1,147 @@
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Voronoi Surface Reconstruction Studio</title>
+    <link rel="stylesheet" href="style.css">
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+    <link href="https://fonts.googleapis.com/css2?family=Exo+2:wght@400;600;700;800&family=Sora:wght@400;600&display=swap" rel="stylesheet">
+
+    <!-- Import Map -->
+    <script type="importmap">
+        {
+            "imports": {
+                "three": "https://unpkg.com/three@0.160.0/build/three.module.js",
+                "three/addons/": "https://unpkg.com/three@0.160.0/examples/jsm/"
+            }
+        }
+    </script>
+</head>
+
+<body>
+
+    <!-- Viewer Canvas Container -->
+    <div id="viewer-container"></div>
+
+    <!-- UI Sidebar -->
+    <div id="sidebar">
+        <div class="project-kicker">Project Theme</div>
+        <h1>Surface Reconstruction Using Voronoi Balls + Ball Merge</h1>
+        <p class="panel-subtitle">Load damaged datasets with holes, then run reconstruction to fill missing surface portions.</p>
+
+        <div class="control-group">
+            <label for="dataset">Dataset Selection</label>
+            <select id="dataset">
+                <option value="">Loading...</option>
+            </select>
+            <button id="btn-dataset-input">Dataset Input</button>
+            <button id="btn-reconstruct" class="cta">Surface Reconstruction</button>
+        </div>
+
+        <div class="control-group">
+            <label>Pipeline Status</label>
+            <div id="reconstruction-status" class="status-pending">Waiting for dataset input</div>
+            <div id="reconstruction-details">Choose a dataset such as Bunny or Armadillo, then click Dataset Input.</div>
+        </div>
+
+        <div class="control-group">
+            <label>Viewer Tools</label>
+            <button id="btn-wireframe">Toggle Wireframe</button>
+            <button id="btn-autorotate" class="active">Auto Rotate</button>
+        </div>
+
+        <div id="metadata">
+            <div class="meta-row">
+                <span>Vertices:</span>
+                <span id="meta-verts">-</span>
+            </div>
+            <div class="meta-row">
+                <span>Triangles:</span>
+                <span id="meta-tris">-</span>
+            </div>
+        </div>
+    </div>
+
+    <!-- Splash Screen -->
+    <div id="splash-screen">
+        <div class="splash-content">
+            <div id="splash-canvas"></div>
+            <h1 class="splash-title">Voronoi Surface Reconstructor</h1>
+            <p class="splash-subtitle">Hole Filling for Bunny, Armadillo, and Similar Incomplete Point-Cloud Surfaces</p>
+            <p class="splash-meta">Pipeline: Dataset Input -> Voronoi Balls -> Ball Merge -> Surface Reconstruction Successful</p>
+            <div class="splash-loader">
+                <div class="dot dot-1"></div>
+                <div class="dot dot-2"></div>
+                <div class="dot dot-3"></div>
+            </div>
+        </div>
+    </div>
+
+    <!-- Loading Dialog -->
+    <div id="loading-dialog">
+        <div class="loading-dialog-content">
+            <div class="progress-container">
+                <h2 id="loading-title">Processing Dataset</h2>
+                <p id="loading-subtitle">Running Voronoi-based surface reconstruction...</p>
+                <div class="progress-messages">
+                    <div class="progress-message" data-step="1">
+                        <div class="progress-dot"></div>
+                        <span class="progress-text">Analysing dataset structure...</span>
+                    </div>
+                    <div class="progress-message" data-step="2">
+                        <div class="progress-dot"></div>
+                        <span class="progress-text">Computing Voronoi cells...</span>
+                    </div>
+                    <div class="progress-message" data-step="3">
+                        <div class="progress-dot"></div>
+                        <span class="progress-text">Reconstructing shapes using Voronoi balls...</span>
+                    </div>
+                    <div class="progress-message" data-step="4">
+                        <div class="progress-dot"></div>
+                        <span class="progress-text">Preparing results...</span>
+                    </div>
+                </div>
+                <div class="loading-bar">
+                    <div class="loading-bar-fill"></div>
+                </div>
+                <div id="loading-time-info">Time elapsed: 0.0s</div>
+            </div>
+        </div>
+    </div>
+
+    <!-- Loading Spinner -->
+    <div id="loader">
+        <div class="spinner"></div>
+        <span>Loading 3D Model...</span>
+    </div>
+
+    <!-- Error Handler -->
+    <div id="error-log"></div>
+
+    <!-- Inline Error Catching -->
+    <script>
+        window.addEventListener('error', function (event) {
+            const el = document.getElementById('error-log');
+            if (el) {
+                el.style.display = 'block';
+                el.textContent += `[System Error]: ${event.message}\n`;
+            }
+        });
+
+        window.addEventListener('unhandledrejection', function (event) {
+            const el = document.getElementById('error-log');
+            if (el) {
+                el.style.display = 'block';
+                el.textContent += `[Promise Error]: ${event.reason?.message || event.reason}\n`;
+            }
+        });
+    </script>
+
+    <script type="module" src="script.js"></script>
+
+</body>
+
+</html>
